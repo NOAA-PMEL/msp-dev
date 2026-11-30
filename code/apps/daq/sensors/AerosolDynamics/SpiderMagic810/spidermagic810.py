@@ -17,7 +17,7 @@ from envds.daq.types import DAQEventType as det
 
 import math
 import traceback
-from inversion import StandardInversion, AerosolDynamicsInversion
+from inversion import StandardInversion
 
 task_list = []
 class SpiderMagic810(Sensor):
@@ -41,7 +41,7 @@ class SpiderMagic810(Sensor):
 
                 # Initialize inversion routine with the static grid
                 target_diameters = self.metadata["variables"]["diameter"]["data"]
-                self.inversion_routine = AerosolDynamicsInversion(target_grid=target_diameters)
+                self.inversion_routine = StandardInversion(target_grid=target_diameters)
 
         except FileNotFoundError: 
             sys.exit(1)
