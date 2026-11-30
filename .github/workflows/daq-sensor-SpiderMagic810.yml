@@ -3,7 +3,7 @@ name: Build and Push aerosoldynamics-spidermagic810
 on:
 
   push:
-    branches: [ dev-* , add-SCX21-and-spider-magic-drivers', aps-dndlogdp]
+    branches: [ main, dev-*]
     paths:
       - 'code/apps/daq/sensors/AerosolDynamics/SpiderMagic810/**'
   
@@ -12,6 +12,8 @@ on:
     paths:
       - 'code/apps/daq/sensors/AerosolDynamics/SpiderMagic810/**'
   
+  # workflow_dispatch:
+
   # workflow_run:
   #   workflows: [Build Envds Package]
   #   types: [completed]
@@ -41,6 +43,13 @@ jobs:
 
         - name: 'Checkout Main'
           uses: actions/checkout@v4
+
+        - name: 'Unlock Proprietary Source with git-crypt'
+          run: |
+            sudo apt-get update && sudo apt-get install -y git-crypt
+            echo "${{ secrets.GIT_CRYPT_KEY_BASE64 }}" | base64 --decode > repo-key.key
+            git-crypt unlock repo-key.key
+            rm repo-key.key
 
         - name: 'set env variables'
           run: |

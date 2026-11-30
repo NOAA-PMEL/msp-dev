@@ -33,7 +33,6 @@ def fetch_registry_data(resource_type: str, query_params: dict = None):
     url = f"http://{datastore_url}/{resource_type}-definition/registry/get/"
     try:
         timeout = httpx.Timeout(10.0)
-        # RediSearch will return all matching documents directly based on the query!
         response = httpx.get(url, params=query_params, timeout=timeout) 
         if response.status_code == 200:
             return response.json().get("results", [])
@@ -53,14 +52,12 @@ def get_bundle_varsets(host_id):
                     if sub.get("data", {}).get("host_platform_ref") == host_platform:
                         platforms.add(sub.get("data", {}).get("platform_ref"))
             break
-
     url = f"http://{datastore_url}/variableset-definition/registry/ids/get/"
     try:
         response = httpx.get(url, timeout=10.0)
         all_vs_ids = response.json().get("results", []) if response.status_code == 200 else []
     except Exception:
         all_vs_ids = []
-
     active_varsets = {}
     for full_id in all_vs_ids:
         if not full_id: continue
@@ -68,9 +65,9 @@ def get_bundle_varsets(host_id):
         if len(parts) >= 4:
             vs_platform = parts[0]
             if vs_platform in platforms:
-                short_id = f"{parts[1]}::{parts[3]}"
+                # Unique routing ID using platform::vmap::vs
+                short_id = f"{parts[0]}::{parts[1]}::{parts[3]}"
                 active_varsets[short_id] = full_id
-
     return active_varsets
 
 def layout(deployment_id=None):
@@ -79,7 +76,6 @@ def layout(deployment_id=None):
         
     active_varsets = get_bundle_varsets(deployment_id)
     
-    # Pre-process all variable metadata for fast client-side sorting
     varset_data = []
     for short_id, full_id in active_varsets.items():
         var_names = []
@@ -107,9 +103,8 @@ def layout(deployment_id=None):
             "var_names": var_names,
             "deployment_id": deployment_id
         })
-
+        
     return html.Div([
-        # --- HEADER STRIP ---
         dbc.Row([
             dbc.Col([
                 html.H2([html.I(className="bi bi-collection-play me-2 text-primary"), "Telemetry Streams"], className="text-dark fw-bold mb-0"),
@@ -125,15 +120,12 @@ def layout(deployment_id=None):
             )
         ], className="mb-4 mt-3 border-bottom pb-3"),
         
-        # --- MAIN CONTENT GRID ---
         dbc.Row([
-            # CARDS GRID (Stretched full width)
             dbc.Col([
                 html.Div(id="varset-cards-container")
             ], width=12)
         ]),
         
-        # --- STORES ---
         dcc.Store(id="varset-data-store", data=varset_data)
     ])
 
@@ -162,13 +154,17 @@ def render_varset_cards(group_by, varset_data):
             platform_prefix = item["platform"]
             deployment_id = item["deployment_id"]
             
+            # Display only vmap::vs on the card
+            s_parts = short_id.split("::")
+            display_id = f"{s_parts[1]}::{s_parts[2]}" if len(s_parts) >= 3 else short_id
+            
             badges = [dbc.Badge(v, color="light", text_color="dark", className="me-1 mb-1 rounded-pill border shadow-sm", style={"fontSize": "0.7rem"}) for v in var_names] if var_names else [html.Span("No variables found", className="text-muted small fst-italic")]
             
             cards.append(
                 dbc.Col(
                     dbc.Card([
                         dbc.CardHeader([
-                            html.H5([html.I(className="bi bi-activity me-2 text-primary"), short_id], className="mb-0 fw-bold text-dark text-truncate"),
+                            html.H5([html.I(className="bi bi-activity me-2 text-primary"), display_id], className="mb-0 fw-bold text-dark text-truncate"),
                             html.Span(platform_prefix, className="font-monospace small text-muted text-truncate d-block mt-1")
                         ], className="bg-light p-2 border-bottom"),
                         dbc.CardBody([
@@ -184,7 +180,7 @@ def render_varset_cards(group_by, varset_data):
                     width=12, md=12, lg=6, xl=4, className="mb-4"
                 )
             )
-            
+        
         icon_map = {
             "type": "bi-diagram-3",
             "vmap": "bi-map",
@@ -199,7 +195,7 @@ def render_varset_cards(group_by, varset_data):
             header_text = f"Map: {header_text}"
         elif group_by == "platform":
             header_text = f"Platform: {header_text}"
-
+            
         sections.append(html.Div([
             html.H4([html.I(className=f"bi {icon} me-2 text-secondary"), header_text], className="fw-bold mb-3 border-bottom pb-2 text-dark"),
             dbc.Row(cards)

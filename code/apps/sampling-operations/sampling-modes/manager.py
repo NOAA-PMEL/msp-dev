@@ -30,10 +30,12 @@ logging.basicConfig(handlers=[handler])
 L = logging.getLogger("SamplingModesManager")
 L.setLevel(logging.DEBUG)
 
+
 class SamplingModesConfig(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8080
     debug: bool = True
+    log_level: str = "INFO"
 
     daq_id: str | None = None
 
@@ -55,17 +57,22 @@ class SamplingMode:
     """Evaluates environmental requirements and triggers assigned SamplingActions."""
     def __init__(self, config, status_buffer, actions_buffer):
         self.logger = logging.getLogger(self.__class__.__name__)
-        self.logger.setLevel(logging.INFO)
+        sys_config = SamplingModesConfig()
+        try:
+            self.logger.setLevel(sys_config.log_level.upper())
+        except (ValueError, AttributeError):
+            self.logger.setLevel(logging.INFO)
+        # self.logger.setLevel(logging.INFO)
         self.config = config
         self.status_buffer = status_buffer
         self.actions_buffer = actions_buffer
         self.requirements = {}
         self.actions = {"true": [], "false": []}
         
-        # --- FIX 1: Initialize to None and track execution exclusivity ---
+        # --- FIX: Default to True so the mode evaluates autonomously based on its requirements ---
         self.current_state = None 
         self.last_status_time = 0 
-        self.active = False
+        self.active = True
         self._last_executed_state = None 
         
         self._configure_requirements()
@@ -90,20 +97,17 @@ class SamplingMode:
         app_group = id_block.get("app_group", "")
         
         # Map app_group to the strict CamelCase kind used in your requirements JSON
-        req_kind = "SamplingCondition" if app_group == "condition" else "SamplingState" if app_group == "state" else "SamplingMode" if app_group == "mode" else app_group
+        req_kind = "SamplingCondition" if app_group == "condition" else "SamplingState" if app_group == "state" else "SamplingMode" if app_group == "mode" else "SystemMode" if app_group == "system" else app_group
         name = id_block.get("app_uid")
         
-        # DYNAMICALLY grab the actual status depending on the app_group!
-        if app_group == "condition":
-            actual_status = state_block.get("condition_met", {}).get("actual", "false")
-        elif app_group == "state":
-            actual_status = state_block.get("state_active", {}).get("actual", "false")
-        elif app_group == "mode":
-            actual_status = state_block.get("mode_active", {}).get("actual", "false")
-        else:
-            actual_status = "false"
-            
-        is_met = (str(actual_status).lower() == "true")
+        # DYNAMICALLY grab the actual status for ANY app_group
+        actual_status = "false"
+        for k, v in state_block.items():
+            if isinstance(v, dict) and "actual" in v:
+                actual_status = v["actual"]
+                break
+                
+        is_met = (str(actual_status).lower() in ["true", "active", "1", "yes"])
         
         self.logger.debug("SamplingMode update", extra={"mode_name": self.config.get("metadata", {}).get("name"), "req_kind": req_kind, "req_name": name, "is_met": is_met})
         
@@ -124,7 +128,13 @@ class SamplingMode:
         ]
         latest_status = all(mode_status) if mode_status else False
         
-        self.logger.debug("evaluate", extra={"mode_name": self.config.get("metadata", {}).get("name"), "mode_status_array": mode_status, "latest_status": latest_status})
+        self.logger.debug("evaluate_start", extra={
+            "mode_name": self.config.get("metadata", {}).get("name"), 
+            "requirements": self.requirements,
+            "mode_status_array": mode_status, 
+            "latest_status": latest_status,
+            "is_active_flag": self.active
+        })
         
         # 2. Check for Heartbeat or Change
         now = get_datetime().timestamp()
@@ -161,6 +171,13 @@ class SamplingMode:
             await self.status_buffer.put({"status": status_update})
             
         # 5. Handle action execution. MUST be active. MUST fire if state changed OR if we just became active.
+        self.logger.debug("action_execution_gate", extra={
+            "mode_name": self.config.get("metadata", {}).get("name"),
+            "is_active": self.active,
+            "last_executed_state": self._last_executed_state,
+            "current_state": self.current_state
+        })
+        
         if self.active and self._last_executed_state != self.current_state:
             self.logger.info("Executing actions", extra={"mode_name": self.config.get("metadata", {}).get("name"), "state": self.current_state})
             await self.execute_actions(self.current_state)
@@ -168,6 +185,7 @@ class SamplingMode:
             
         # If we become inactive, reset the execution tracker so it fires fresh next time it activates
         if not self.active and self._last_executed_state is not None:
+            self.logger.debug("Resetting execution tracker due to inactive mode", extra={"mode_name": self.config.get("metadata", {}).get("name")})
             self._last_executed_state = None
 
     async def execute_actions(self, state: bool):
@@ -191,6 +209,12 @@ class SamplingMode:
 class SamplingAction:
     """Executes python modules to compute physical system settings."""
     def __init__(self, config, actions_target_buffer):
+        self.logger = logging.getLogger(self.__class__.__name__)
+        sys_config = SamplingModesConfig()
+        try:
+            self.logger.setLevel(sys_config.log_level.upper())
+        except (ValueError, AttributeError):
+            self.logger.setLevel(logging.INFO)
         self.config = config
         self.actions_target_buffer = actions_target_buffer
         self.sources = {"data": {}}
@@ -205,23 +229,37 @@ class SamplingAction:
         for src_name, src in self.config.get("sources", {}).items():
             src_id = f"{src['variablemap_name']}::{src['variableset_name']}"
             source_vars[src_name] = self.sources["data"].get(src_id, {}).get(src["variable"], {}).get("data")
+            
+        action_name = self.config.get("metadata", {}).get("name")
+        self.logger.debug("action_run_started", extra={"action_name": action_name, "source_vars": source_vars})
+        
         try:
             res = await self.method(**source_vars) if asyncio.iscoroutinefunction(self.method) else self.method(**source_vars)
+            self.logger.debug("action_method_returned", extra={"action_name": action_name, "result": res})
+            
             if res:
                 for t_name, t in self.config.get("targets", {}).items():
                     if t_name in res:
+                        self.logger.debug("action_pushing_target", extra={"action_name": action_name, "target_name": t_name, "target_val": res[t_name]})
                         await self.actions_target_buffer.put({t_name: {"data": res[t_name], "metadata": t}})
         except Exception as e:
-            L.error("action_execution_failed", extra={"reason": str(e)})
+            L.error("action_execution_failed", extra={"action_name": action_name, "reason": str(e)})
 
 class SamplingModesManager:
     def __init__(self):
-        # ---> ADD THESE TWO LINES <---
         self.logger = logging.getLogger(self.__class__.__name__)
-        self.logger.setLevel(logging.INFO)
-        
-        self.logger.debug("SamplingModesManager instantiated")
         self.config = SamplingModesConfig()
+        
+        try:
+            log_level = self.config.log_level.upper()
+            L.setLevel(log_level)
+            self.logger.setLevel(log_level)
+        except (ValueError, AttributeError):
+            L.setLevel(logging.INFO)
+            # self.logger.setLevel(logging.INFO)
+            
+        self.logger.debug("SamplingModesManager instantiated")
+            
         self.modes, self.actions = {}, {}
         self.status_buffer = None
         self.actions_buffer = None
@@ -395,8 +433,8 @@ class SamplingModesManager:
                         self.logger.warning(f"REJECTED STALE CONFIG: {name} ({new_time_str} is older than active {existing_time_str})")
                         return
                     if new_time == existing_time:
-                        if existing_config == cfg:
-                            return # Config hasn't changed and timestamp is the same
+                        self.logger.debug(f"DEBUG load_mode: {composite_key} times are equal. SKIPPING reload.")
+                        return # Already active
                 # ------------------------------------------------------------
                 
                 if hasattr(existing_entry, 'stop'):
@@ -435,8 +473,8 @@ class SamplingModesManager:
                         L.warning(f"REJECTED STALE CONFIG: {name} ({new_time_str} is older than active {existing_time_str})")
                         return
                     if new_time == existing_time:
-                        if existing_config == cfg:
-                            return # Config hasn't changed
+                        self.logger.debug(f"DEBUG load_action: {composite_key} times are equal. SKIPPING reload.")
+                        return # Already active
                 # ------------------------------------------------------------
 
                 if hasattr(old_action, 'stop'):
@@ -673,10 +711,27 @@ class SamplingModesManager:
                             ce_type = ce.get("type", "")
                             
                             if ce.get("source") == my_id: continue
+
+                            # --- THE FIX 1: Universal Deployment Isolation ---
+                            # Protects both data.update and status.update from crosstalk
+                            incoming_dep_ref = ce.get("deploymentref")
+                            if not incoming_dep_ref:
+                                incoming_dep_ref = ce.data.get("attributes", {}).get("deployment_ref", {}).get("data", "")
+                            
+                            if incoming_dep_ref and self.config.deployment_ref and self.config.deployment_ref != "unknown":
+                                if incoming_dep_ref != self.config.deployment_ref:
+                                    continue 
+                            # -----------------------------------------------
                             
                             if "data.update" in ce_type:
                                 self.logger.debug("mqtt_listen_loop received data.update", extra={"ce_type": ce_type, "ce_source": ce.get("source")})
-                                src_id = ce.get("source", "").split(".")[-1]
+                                
+                                # --- THE FIX 2: Extract exact variablesetid from headers to avoid truncation ---
+                                src_id = ce.get("variablesetid", "")
+                                if not src_id:
+                                    src_id = ce.get("source", "").split(".")[-1]
+                                # -------------------------------------------------
+
                                 ts = ce.data.get("variables", {}).get("time", {}).get("data")
                                 for action_obj in self.actions.values():
                                     for req_src in action_obj.config.get("sources", {}).values():
@@ -691,7 +746,7 @@ class SamplingModesManager:
                                 for mode in self.modes.values(): 
                                     await mode.update(ce.data)
                                     
-                            # --- NEW: Listen for activation requests from SystemModes ---
+                            # --- Listen for activation requests from SystemModes ---
                             elif ce_type == "envds.samplingmode.activation.request":
                                 mode_name = ce.data.get("mode_name")
                                 active_flag = ce.data.get("active", False)
@@ -718,12 +773,27 @@ class SamplingModesManager:
                                     await target_mode.evaluate()
                             # ----------------------------------------------------------
                             
-                            # --- NEW: Listen for incoming remote transition overrides ---
+                            # --- Listen for incoming remote transition overrides ---
                             elif ce_type == "envds.sampling-operations.transition.request":
                                 self.logger.info(f"Received remote transition command: {ce.data}")
                                 await self.transitions_buffer.put(ce.data)
                             # ----------------------------------------------------------
-                                    
+                            
+                            # --- Listen for explicit manual action executions from dashboard ---
+                            elif ce_type == "envds.action.execute.request":
+                                action_name = ce.data.get("action", {}).get("name")
+                                if action_name:
+                                    self.logger.info(f"Received manual action execution request for '{action_name}'")
+                                    # Drop it directly into the actions buffer with the matching deployment namespace
+                                    await self.actions_buffer.put({
+                                        "action": {
+                                            "name": action_name,
+                                            "namespace": self.config.deployment_ref
+                                        }, 
+                                        "state": True
+                                    })
+                            # -------------------------------------------------------------------
+
                         except Exception as inner_e: 
                             self.logger.error("Error processing MQTT message", extra={"reason": str(inner_e)})
             except MqttError:
@@ -1041,11 +1111,11 @@ class SamplingModesManager:
                             # Fetch the VariableMap from the local Datastore
                             resp = await self.submit_request(
                                 path="variablemap-definition/registry/get", 
-                                query={"name": v_map_name}
+                                query={"variablemap": v_map_name}
                             )
                             if resp and "results" in resp and resp["results"]:
                                 vmap_def = resp["results"][0]
-                                var_def = vmap_def.get("data", {}).get("variables", {}).get(v_name, {})
+                                var_def = vmap_def.get("variables", {}).get(v_name, {})
                                 
                                 # Extract source hardware mapping
                                 if var_def.get("map_type") == "direct":
@@ -1080,18 +1150,13 @@ class SamplingModesManager:
                         extra_header = {"deviceid": t_id} # Strictly uses deviceid attribute
                     # -------------------------------------------------------------------------
                     
-                    # --- FIX 2: EMIT NESTED PAYLOAD SCHEMAS TO MATCH THE DASHBOARD CONTRACT ---
-                    # Replaced the flat {"settings": X, "requested": Y} configuration block
-                    # with the nested object structure to achieve unified cross-system synergy.
+                    # --- REVERTED FIX 2: RESTORE STRICT FLAT PAYLOAD SCHEMA ---
                     event = SamplingEvent.create(
                         type=ce_type, 
                         source=source_id,
                         data={
-                            "settings": {
-                                sensor_var_name: {
-                                    "requested": val
-                                }
-                            }
+                            "settings": sensor_var_name,
+                            "requested": val
                         },
                         extra_header=extra_header
                     )

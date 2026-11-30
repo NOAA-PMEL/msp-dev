@@ -11,6 +11,9 @@ from pydantic import BaseSettings
 from ulid import ULID
 from datetime import datetime, timezone # <--- NEW: For time-bound allocations
 
+from cloudevents.conversion import to_json
+from envds.sampling.event import SamplingEvent
+
 L = logging.getLogger(__name__)
 
 dash.register_page(
@@ -50,12 +53,59 @@ def fetch_registry_data(resource_type: str, query_params: dict = None):
     return []
 
 # --- DEPLOYMENT BUNDLE FETCH ---
-def get_deployment_bundle(host_id):
-    """Fetches a host deployment and all its sub-deployments using the Datastore Graph Index."""
+# def get_deployment_bundle(host_id):
+#     """Fetches a host deployment and all its sub-deployments using the Datastore Graph Index."""
     
-    # 1. Fetch ONLY the specific host deployment using its name
-    host_deps = fetch_registry_data("deployment", {"name": host_id})
-    host_dep = host_deps[0] if host_deps else None
+#     # 1. Fetch ONLY the specific host deployment using its name
+#     host_deps = fetch_registry_data("deployment", {"name": host_id})
+#     host_dep = host_deps[0] if host_deps else None
+    
+#     subs = []
+#     platforms = set()
+    
+#     if host_dep:
+#         host_platform_ref = host_dep.get("data", {}).get("platform_ref")
+        
+#         if host_platform_ref:
+#             platforms.add(host_platform_ref)
+            
+#             # 2. Fetch ONLY the sub-deployments physically hosted by this platform
+#             subs = fetch_registry_data("deployment", {"host_platform_ref": host_platform_ref})
+            
+#             for sub in subs:
+#                 sub_pref = sub.get("data", {}).get("platform_ref")
+#                 if sub_pref:
+#                     platforms.add(sub_pref)
+                
+#     # 3. Fetch Variableset IDs mapped to these platforms
+#     url = f"http://{datastore_url}/variableset-definition/registry/ids/get/"
+#     try:
+#         timeout = httpx.Timeout(10.0)
+#         response = httpx.get(url, timeout=timeout)
+#         all_vs_ids = response.json().get("results", []) if response.status_code == 200 else []
+#     except Exception as e:
+#         L.error(f"Failed to fetch variableset IDs: {e}")
+#         all_vs_ids = []
+
+#     required_varsets = set()
+#     for full_id in all_vs_ids:
+#         if not full_id: continue
+#         parts = full_id.split("::")
+#         if len(parts) >= 4:
+#             vs_platform = parts[0]
+#             if vs_platform in platforms:
+#                 routing_key = f"{parts[1]}::{parts[3]}"
+#                 required_varsets.add(routing_key)
+
+#     return host_dep, subs, list(required_varsets)
+
+def get_deployment_bundle(host_id):
+    """Fetches a host deployment and all its sub-deployments exactly, avoiding fuzzy DB matches."""
+    
+    all_deployments = fetch_registry_data("deployment")
+    
+    # 1. Fetch ONLY the specific host deployment using its exact name
+    host_dep = next((d for d in all_deployments if d.get("metadata", {}).get("name") == host_id), None)
     
     subs = []
     platforms = set()
@@ -66,14 +116,14 @@ def get_deployment_bundle(host_id):
         if host_platform_ref:
             platforms.add(host_platform_ref)
             
-            # 2. Fetch ONLY the sub-deployments physically hosted by this platform
-            subs = fetch_registry_data("deployment", {"host_platform_ref": host_platform_ref})
-            
-            for sub in subs:
-                sub_pref = sub.get("data", {}).get("platform_ref")
-                if sub_pref:
-                    platforms.add(sub_pref)
-                
+            # 2. Fetch ONLY the sub-deployments physically hosted by this platform exactly
+            for sub in all_deployments:
+                if sub.get("data", {}).get("host_platform_ref") == host_platform_ref:
+                    subs.append(sub)
+                    sub_pref = sub.get("data", {}).get("platform_ref")
+                    if sub_pref:
+                        platforms.add(sub_pref)
+                        
     # 3. Fetch Variableset IDs mapped to these platforms
     url = f"http://{datastore_url}/variableset-definition/registry/ids/get/"
     try:
@@ -83,7 +133,7 @@ def get_deployment_bundle(host_id):
     except Exception as e:
         L.error(f"Failed to fetch variableset IDs: {e}")
         all_vs_ids = []
-
+        
     required_varsets = set()
     for full_id in all_vs_ids:
         if not full_id: continue
@@ -91,9 +141,10 @@ def get_deployment_bundle(host_id):
         if len(parts) >= 4:
             vs_platform = parts[0]
             if vs_platform in platforms:
-                routing_key = f"{parts[1]}::{parts[3]}"
+                # THE FIX: Match the new platform::vmap::vs routing key format for KPI WebSockets
+                routing_key = f"{parts[0]}::{parts[1]}::{parts[3]}"
                 required_varsets.add(routing_key)
-
+                
     return host_dep, subs, list(required_varsets)
 
 def make_kpi_col(title, id_val, icon=None):
@@ -297,6 +348,204 @@ def make_kpi_col(title, id_val, icon=None):
         
 #     return dbc.Accordion(accordion_items, start_collapsed=False, always_open=True, active_item=sorted_deps)
 
+# def build_live_dependency_tree(health_store, host_id):
+#     """
+#     Traverses declarative JSON definitions and builds interactive tabs for ALL 
+#     available System Modes. Automatically cross-references deployment aliases, 
+#     strictly deduplicates tabs, and visually highlights blocking conditions.
+#     """
+#     systemmodes = fetch_registry_data("systemmode")
+#     samplingmodes = fetch_registry_data("samplingmode")
+#     samplingstates = fetch_registry_data("samplingstate")
+    
+#     print("\n================ [DEBUG: DEPENDENCY TREE] ================")
+#     print(f"Datastore returned {len(systemmodes)} SystemModes")
+#     if systemmodes:
+#         print(f"Sample SystemMode Namespace: {systemmodes[0].get('metadata', {}).get('sampling_namespace')}")
+#     print("==========================================================")
+        
+#     if not health_store:
+#         return html.P("No telemetry available to build dependency tree.", className="text-danger text-center my-4")
+
+#     # Sort so the Host Node appears first, followed by the payloads
+#     sorted_deps = sorted(health_store.keys(), key=lambda x: 0 if x == host_id else 1)
+#     accordion_items = []
+    
+#     for dep_ref in sorted_deps:
+#         node_telemetry = health_store.get(dep_ref, {})
+        
+#         # --- 1. ALIAS CROSS-REFERENCING (Refactored for Speed) ---
+#         this_dep_results = fetch_registry_data("deployment", {"name": dep_ref})
+#         this_dep = this_dep_results[0] if this_dep_results else {}
+#         platform_ref = this_dep.get("data", {}).get("platform_ref", "")
+        
+#         related_dep_names = [dep_ref]
+#         if platform_ref:
+#             related_deps = fetch_registry_data("deployment", {"platform_ref": platform_ref})
+#             for d in related_deps:
+#                 n = d.get("metadata", {}).get("name")
+#                 if n and n not in related_dep_names:
+#                     related_dep_names.append(n)
+        
+#         print(f"\nEvaluating Scoping for Node: {dep_ref}")
+#         print(f"Allowed Aliases for Matching: {related_dep_names}")
+                    
+#         # --- 2. STRICT DEDUPLICATION & SCOPING ---
+#         def build_scoped_dict(source_list):
+#             scoped = {}
+#             for item in source_list:
+#                 name = item.get("metadata", {}).get("name")
+#                 ns = item.get("metadata", {}).get("sampling_namespace", "")
+#                 if not name: continue
+                
+#                 is_match = any(alias in ns for alias in related_dep_names)
+#                 if is_match:
+#                     if dep_ref in ns or name not in scoped:
+#                         scoped[name] = item
+#                 else:
+#                     if item.get("kind") == "SystemMode":
+#                         print(f"   [REJECTED] {name} | Namespace '{ns}' did not match any allowed aliases.")
+                        
+#             if not scoped:
+#                 for item in source_list:
+#                     name = item.get("metadata", {}).get("name")
+#                     if name and name not in scoped:
+#                         scoped[name] = item
+#             return scoped
+            
+#         node_sys_modes_dict = build_scoped_dict(systemmodes)
+#         node_samp_modes_dict = build_scoped_dict(samplingmodes)
+#         node_samp_states_dict = build_scoped_dict(samplingstates)
+        
+#         node_sys_modes = list(node_sys_modes_dict.values())
+#         print(f"Final Scoped SystemModes for {dep_ref}: {len(node_sys_modes)}")
+
+#         # --- 3. TELEMETRY CHECKER ---
+#         def check_if_uid_is_active(uid):
+#             status_record = node_telemetry.get(uid)
+#             if not status_record: return False
+#             state_block = status_record.get("state", {})
+#             for k, v in state_block.items():
+#                 actual = str(v.get("actual", "") if isinstance(v, dict) else v).lower()
+#                 if actual in ["true", "active", "1", "yes"]: return True
+#             return False
+
+#         active_system_mode = "unknown"
+#         for uid, status in node_telemetry.items():
+#             if status.get("id", {}).get("app_group", "") == "system":
+#                 if check_if_uid_is_active(uid):
+#                     active_system_mode = uid
+#                     break
+
+#         node_sys_modes.sort(key=lambda x: (0 if x.get("metadata", {}).get("name") == active_system_mode else 1, x.get("metadata", {}).get("name")))
+
+#         is_host = (dep_ref == host_id)
+#         node_label = "HOST NODE" if is_host else "SUB-NODE"
+#         icon_class = "bi-hdd-network text-primary" if is_host else "bi-hdd text-info"
+        
+#         # --- 4. BUILD TABS WITH BLOCKER HIGHLIGHTS ---
+#         mode_tabs = []
+#         for mode_config in node_sys_modes:
+#             sm_name_top = mode_config.get("metadata", {}).get("name", "unknown")
+#             is_active_mode = (sm_name_top == active_system_mode)
+            
+#             tab_label = f"🟢 {sm_name_top.upper()}" if is_active_mode else sm_name_top.upper()
+
+#             tree_components = []
+#             requirements = mode_config.get("requirements", [])
+            
+#             if not requirements:
+#                 tree_components.append(html.P(f"System Mode '{sm_name_top.upper()}' operates standalone with no active or required sampling logic.", className="text-muted text-center fst-italic my-4"))
+#             else:
+#                 for req in requirements:
+#                     if req.get("kind") == "SamplingMode":
+#                         sm_name = req.get("name")
+#                         sm_is_active = check_if_uid_is_active(sm_name)
+                        
+#                         sm_badge_color = "success" if sm_is_active else "danger"
+#                         sm_status_label = "RUNNING" if sm_is_active else "HALTED / PENDING"
+                        
+#                         nested_state_rows = []
+#                         sm_definition = node_samp_modes_dict.get(sm_name)
+                        
+#                         if sm_definition:
+#                             for sm_req in sm_definition.get("requirements", []):
+#                                 if sm_req.get("kind") == "SamplingState":
+#                                     ss_name = sm_req.get("name")
+#                                     ss_is_active = check_if_uid_is_active(ss_name)
+                                    
+#                                     ss_badge_color = "success" if ss_is_active else "danger"
+#                                     ss_status_label = "STABILIZED" if ss_is_active else "NOT STABILIZED"
+                                    
+#                                     nested_condition_items = []
+#                                     ss_definition = node_samp_states_dict.get(ss_name)
+                                    
+#                                     if ss_definition:
+#                                         for cond_req in ss_definition.get("requirements", []):
+#                                             if cond_req.get("kind") == "SamplingCondition":
+#                                                 cond_name = cond_req.get("name")
+#                                                 cond_is_met = check_if_uid_is_active(cond_name)
+                                                
+#                                                 cond_icon = "bi-check-circle-fill text-success" if cond_is_met else "bi-x-circle-fill text-danger"
+#                                                 cond_badge = dbc.Badge("MET", color="success", className="ms-2") if cond_is_met else dbc.Badge("BLOCKING (UNMET)", color="danger", className="ms-2 shadow-sm")
+                                                
+#                                                 row_class = "list-group-item ps-5 border-0 py-2"
+#                                                 if not cond_is_met:
+#                                                     row_class += " bg-danger bg-opacity-10 rounded my-1"
+                                                
+#                                                 nested_condition_items.append(html.Li([
+#                                                     html.I(className=f"bi {cond_icon} me-2"),
+#                                                     html.Span("Condition: ", className="text-muted small"),
+#                                                     html.Span(f"{cond_name}", className="font-monospace fw-bold text-dark"),
+#                                                     cond_badge
+#                                                 ], className=row_class))
+
+#                                     state_row_class = "list-group-item ps-4 border-0 pb-1"
+#                                     if not ss_is_active:
+#                                         state_row_class += " border-start border-danger border-3"
+                                        
+#                                     nested_state_rows.append(html.Div([
+#                                         html.Li([
+#                                             html.I(className="bi bi-arrow-return-right me-2 opacity-50 text-primary"),
+#                                             html.Span("Required State: ", className="text-muted small me-1"),
+#                                             html.Span(f"{ss_name}", className="fw-bold text-dark me-2 font-monospace"),
+#                                             dbc.Badge(ss_status_label, color=ss_badge_color, className="fw-bold", style={"fontSize": "0.65rem"})
+#                                         ], className=state_row_class),
+#                                         html.Ul(nested_condition_items, className="list-group list-group-flush mb-2") if nested_condition_items else ""
+#                                     ]))
+
+#                         tree_components.append(dbc.Card([
+#                             dbc.CardHeader([
+#                                 html.I(className="bi bi-toggles me-2 text-primary"),
+#                                 html.Span("Required Mode: ", className="text-muted small me-1"),
+#                                 html.Span(sm_name, className="fw-bold text-dark font-monospace"),
+#                                 dbc.Badge(sm_status_label, color=sm_badge_color, className="float-end fw-bold mt-1 shadow-sm")
+#                             ], className="bg-white border-bottom-0 p-2"),
+#                             dbc.CardBody(
+#                                 html.Ul(nested_state_rows, className="list-group list-group-flush p-0 m-0"),
+#                                 className="p-1 bg-light border-top"
+#                             ) if nested_state_rows else ""
+#                         ], className="mb-3 shadow-sm border" + (" border-danger" if not sm_is_active else "")))
+
+#             mode_tabs.append(dbc.Tab(
+#                 html.Div(tree_components, className="pt-3"), 
+#                 label=tab_label, 
+#                 tab_id=sm_name_top
+#             ))
+
+#         accordion_items.append(dbc.AccordionItem(
+#             dbc.Tabs(mode_tabs, active_tab=active_system_mode if active_system_mode != "unknown" else None),
+#             title=html.Div([
+#                 html.I(className=f"bi {icon_class} me-2"),
+#                 html.Span(f"{node_label}: ", className="small fw-bold text-muted me-1"),
+#                 html.Span(dep_ref, className="font-monospace fw-bold text-dark me-3"),
+#                 dbc.Badge(f"MODE: {active_system_mode.upper()}", color="dark", className="shadow-sm")
+#             ]),
+#             item_id=dep_ref
+#         ))
+        
+#     return dbc.Accordion(accordion_items, start_collapsed=False, always_open=True, active_item=sorted_deps)
+
 def build_live_dependency_tree(health_store, host_id):
     """
     Traverses declarative JSON definitions and builds interactive tabs for ALL 
@@ -306,16 +555,17 @@ def build_live_dependency_tree(health_store, host_id):
     systemmodes = fetch_registry_data("systemmode")
     samplingmodes = fetch_registry_data("samplingmode")
     samplingstates = fetch_registry_data("samplingstate")
+    all_deployments = fetch_registry_data("deployment") # Local exact fetch
     
     print("\n================ [DEBUG: DEPENDENCY TREE] ================")
     print(f"Datastore returned {len(systemmodes)} SystemModes")
     if systemmodes:
         print(f"Sample SystemMode Namespace: {systemmodes[0].get('metadata', {}).get('sampling_namespace')}")
     print("==========================================================")
-        
+            
     if not health_store:
         return html.P("No telemetry available to build dependency tree.", className="text-danger text-center my-4")
-
+        
     # Sort so the Host Node appears first, followed by the payloads
     sorted_deps = sorted(health_store.keys(), key=lambda x: 0 if x == host_id else 1)
     accordion_items = []
@@ -323,22 +573,21 @@ def build_live_dependency_tree(health_store, host_id):
     for dep_ref in sorted_deps:
         node_telemetry = health_store.get(dep_ref, {})
         
-        # --- 1. ALIAS CROSS-REFERENCING (Refactored for Speed) ---
-        this_dep_results = fetch_registry_data("deployment", {"name": dep_ref})
-        this_dep = this_dep_results[0] if this_dep_results else {}
+        # --- 1. ALIAS CROSS-REFERENCING (Exact match to prevent bleed) ---
+        this_dep = next((d for d in all_deployments if d.get("metadata", {}).get("name") == dep_ref), {})
         platform_ref = this_dep.get("data", {}).get("platform_ref", "")
         
         related_dep_names = [dep_ref]
         if platform_ref:
-            related_deps = fetch_registry_data("deployment", {"platform_ref": platform_ref})
-            for d in related_deps:
-                n = d.get("metadata", {}).get("name")
-                if n and n not in related_dep_names:
-                    related_dep_names.append(n)
-        
+            for d in all_deployments:
+                if d.get("data", {}).get("platform_ref") == platform_ref:
+                    n = d.get("metadata", {}).get("name")
+                    if n and n not in related_dep_names:
+                        related_dep_names.append(n)
+                        
         print(f"\nEvaluating Scoping for Node: {dep_ref}")
         print(f"Allowed Aliases for Matching: {related_dep_names}")
-                    
+        
         # --- 2. STRICT DEDUPLICATION & SCOPING ---
         def build_scoped_dict(source_list):
             scoped = {}
@@ -368,7 +617,7 @@ def build_live_dependency_tree(health_store, host_id):
         
         node_sys_modes = list(node_sys_modes_dict.values())
         print(f"Final Scoped SystemModes for {dep_ref}: {len(node_sys_modes)}")
-
+        
         # --- 3. TELEMETRY CHECKER ---
         def check_if_uid_is_active(uid):
             status_record = node_telemetry.get(uid)
@@ -378,16 +627,15 @@ def build_live_dependency_tree(health_store, host_id):
                 actual = str(v.get("actual", "") if isinstance(v, dict) else v).lower()
                 if actual in ["true", "active", "1", "yes"]: return True
             return False
-
+            
         active_system_mode = "unknown"
         for uid, status in node_telemetry.items():
             if status.get("id", {}).get("app_group", "") == "system":
                 if check_if_uid_is_active(uid):
                     active_system_mode = uid
                     break
-
+                    
         node_sys_modes.sort(key=lambda x: (0 if x.get("metadata", {}).get("name") == active_system_mode else 1, x.get("metadata", {}).get("name")))
-
         is_host = (dep_ref == host_id)
         node_label = "HOST NODE" if is_host else "SUB-NODE"
         icon_class = "bi-hdd-network text-primary" if is_host else "bi-hdd text-info"
@@ -398,8 +646,7 @@ def build_live_dependency_tree(health_store, host_id):
             sm_name_top = mode_config.get("metadata", {}).get("name", "unknown")
             is_active_mode = (sm_name_top == active_system_mode)
             
-            tab_label = f"🟢 {sm_name_top.upper()}" if is_active_mode else sm_name_top.upper()
-
+            tab_label = f"  {sm_name_top.upper()}" if is_active_mode else sm_name_top.upper()
             tree_components = []
             requirements = mode_config.get("requirements", [])
             
@@ -441,14 +688,13 @@ def build_live_dependency_tree(health_store, host_id):
                                                 row_class = "list-group-item ps-5 border-0 py-2"
                                                 if not cond_is_met:
                                                     row_class += " bg-danger bg-opacity-10 rounded my-1"
-                                                
+                                                  
                                                 nested_condition_items.append(html.Li([
                                                     html.I(className=f"bi {cond_icon} me-2"),
                                                     html.Span("Condition: ", className="text-muted small"),
                                                     html.Span(f"{cond_name}", className="font-monospace fw-bold text-dark"),
                                                     cond_badge
                                                 ], className=row_class))
-
                                     state_row_class = "list-group-item ps-4 border-0 pb-1"
                                     if not ss_is_active:
                                         state_row_class += " border-start border-danger border-3"
@@ -462,7 +708,6 @@ def build_live_dependency_tree(health_store, host_id):
                                         ], className=state_row_class),
                                         html.Ul(nested_condition_items, className="list-group list-group-flush mb-2") if nested_condition_items else ""
                                     ]))
-
                         tree_components.append(dbc.Card([
                             dbc.CardHeader([
                                 html.I(className="bi bi-toggles me-2 text-primary"),
@@ -475,13 +720,13 @@ def build_live_dependency_tree(health_store, host_id):
                                 className="p-1 bg-light border-top"
                             ) if nested_state_rows else ""
                         ], className="mb-3 shadow-sm border" + (" border-danger" if not sm_is_active else "")))
-
+            
             mode_tabs.append(dbc.Tab(
                 html.Div(tree_components, className="pt-3"), 
                 label=tab_label, 
                 tab_id=sm_name_top
             ))
-
+            
         accordion_items.append(dbc.AccordionItem(
             dbc.Tabs(mode_tabs, active_tab=active_system_mode if active_system_mode != "unknown" else None),
             title=html.Div([
@@ -698,26 +943,71 @@ def layout(deployment_id=None):
     State("c2-mode-select", "value"),
     State("c2-action-select", "value"),
     State("store-deployment-id", "data"),
+    State("store-bundle-ids", "data"),
     prevent_initial_call=True
 )
-def handle_c2_commands(auto_clicks, manual_clicks, apply_clicks, exec_clicks, mode_val, action_val, deployment_id):
+def handle_c2_commands(auto_clicks, manual_clicks, apply_clicks, exec_clicks, mode_val, action_val, deployment_id, bundle_ids):
     if not ctx.triggered: raise PreventUpdate
     trigger_id = ctx.triggered[0]["prop_id"].split(".")[0]
     
-    event = {
-        "type": "envds.control.request", "source": f"envds.{config.daq_id}.dashboard",
-        "id": str(ULID()), "datacontenttype": "application/json",
-        "destpath": f"envds/{config.daq_id}/system/control/request", "deploymentref": deployment_id,
-        "data": {}
-    }
+    # 1. Handle standard system control modes (AUTO/MANUAL/MODE OVERRIDE)
+    if trigger_id in ["btn-mode-auto", "btn-mode-manual", "btn-apply-mode"]:
+        mode_req = "auto" if trigger_id == "btn-mode-auto" else "manual" if trigger_id == "btn-mode-manual" else mode_val
+        if not mode_req and trigger_id == "btn-apply-mode": raise PreventUpdate
+        
+        ce_obj = SamplingEvent.create_system_control_request(
+            source=f"envds.{config.daq_id}.dashboard",
+            data={"system_mode": {"requested": mode_req}},
+            extra_header={
+                "destpath": f"envds/{config.daq_id}/system/control/request",
+                "deploymentref": deployment_id
+            }
+        )
+        return to_json(ce_obj).decode("utf-8")
 
-    if trigger_id == "btn-mode-auto": event["data"] = {"system_mode": {"requested": "auto"}}
-    elif trigger_id == "btn-mode-manual": event["data"] = {"system_mode": {"requested": "manual"}}
-    elif trigger_id == "btn-apply-mode" and mode_val: event["data"] = {"system_mode": {"requested": mode_val}}
-    elif trigger_id == "btn-execute-action" and action_val: event["data"] = {"action": {"requested": action_val}}
-    else: raise PreventUpdate
+    # 2. Handle specific sampling action execution via targeted edge route
+    elif trigger_id == "btn-execute-action" and action_val:
+        target_dep_ref = deployment_id
+        actions = fetch_registry_data("action")
+        matching_actions = [
+            act for act in actions
+            if act.get("metadata", {}).get("name") == action_val
+        ]
 
-    return json.dumps(event)
+        for act in matching_actions:
+            ns = act.get("metadata", {}).get("sampling_namespace", "")
+            matched_bid = next(
+                (b_id for b_id in (bundle_ids or []) if b_id and (ns.endswith(f"/{b_id}") or b_id in ns)),
+                None
+            )
+            if matched_bid:
+                target_dep_ref = matched_bid
+                break
+        else:
+            for act in matching_actions:
+                ns = act.get("metadata", {}).get("sampling_namespace", "")
+                if "/" in ns:
+                    candidate = ns.split("/")[-1]
+                    if candidate and not candidate.startswith("${"):
+                        target_dep_ref = candidate
+                        break
+
+        L.info(
+            f"[DEBUG C2 ACTION] action='{action_val}' | host_deployment_id='{deployment_id}' | "
+            f"bundle_ids={bundle_ids} | resolved_deploymentref='{target_dep_ref}'"
+        )
+
+        ce_obj = SamplingEvent.create_action_execute_request(
+            source=f"envds.{config.daq_id}.dashboard",
+            data={"action": {"name": action_val}}, 
+            extra_header={
+                "destpath": f"envds/{config.daq_id}/sampling-modes/execute/request",
+                "deploymentref": target_dep_ref
+            }
+        )
+        return to_json(ce_obj).decode("utf-8")
+        
+    raise PreventUpdate
 
 @callback(Output("ws-system-ops", "send"), Input("ws-c2-send-buffer", "children"))
 def send_c2_request(payload):
@@ -736,7 +1026,6 @@ def aggregate_health(message, refresh_clicks, current_store, bundle_ids):
     trigger = ctx.triggered_id
     
     if trigger == "btn-refresh-telemetry":
-        # Force a flush of the local health state to clear stale DOM data
         return {}
 
     if current_store is None: current_store = {}
@@ -748,17 +1037,22 @@ def aggregate_health(message, refresh_clicks, current_store, bundle_ids):
         dep_ref = ce.get("deploymentref", "")
          
         if "control.update" in ce_type:
-            mode = ce.get("data", {}).get("mode", "auto")
+            # FIX: Safely fallback to empty dict if "data" is null in the payload
+            data_block = ce.get("data") or {}
+            mode = data_block.get("mode", "auto")
+            
             if "control" not in current_store: current_store["control"] = {}
             current_store["control"]["mode"] = mode
             return current_store
+            
         if not dep_ref or dep_ref.lower() == "unknown": 
              raise PreventUpdate
          
         if bundle_ids and dep_ref not in bundle_ids:
             raise PreventUpdate
          
-        status_data = ce.get("data", {})
+        # FIX: Safely handle null "data" for telemetry statuses
+        status_data = ce.get("data") or {}
         app_uid = status_data.get("id", {}).get("app_uid", "")
          
         if dep_ref and app_uid:
@@ -766,8 +1060,9 @@ def aggregate_health(message, refresh_clicks, current_store, bundle_ids):
             status_data["isprimarycontroller"] = ce.get("isprimarycontroller", "false")
             current_store[dep_ref][app_uid] = status_data
             return current_store
+            
     except Exception as e:
-        L.error(f"Health Parse Error: {e}")
+        L.error(f"Health Parse Error: {e} | Payload: {message.get('data')}")
          
     raise PreventUpdate
 

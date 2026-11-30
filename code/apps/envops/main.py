@@ -141,21 +141,38 @@ async def mqtt_listen_task():
                                 await manager.broadcast(ce_str, "deployment_c2", dep_id)
                             
                             for fleet_id in manager.active_connections.get("fleet", {}).keys():
-                                # ---> THE FIX: Send ce_str instead of payload_str <---
                                 await manager.broadcast(ce_str, "fleet", fleet_id)
 
                         # 2. Route Variableset Telemetry to Variableset WebSockets
-                        elif ce_type in ["envds.variableset.data.update"]:
-                            vs_id = source.split(".")[-1] 
-                            # await manager.broadcast(payload_str, "variableset", vs_id)
-                            await manager.broadcast(json.dumps(ce.data), "variableset", vs_id)
+                        elif "variableset.data.update" in ce_type:
+                            attrs = ce.data.get("attributes", {})
+                            platform = attrs.get("platform", {}).get("data", "unknown")
+                            vmap = attrs.get("variablemap_id", {}).get("data") or attrs.get("variablemap", {}).get("data", "unknown")
+                            
+                            # THE FIX: Robustly extract vs_name utilizing CE headers if missing from payload attributes
+                            vs_name = attrs.get("variableset_id", {}).get("data") or attrs.get("variableset", {}).get("data")
+                            if not vs_name:
+                                hdr_id = ce.get("variablesetid", "")
+                                if hdr_id and "::" in hdr_id:
+                                    vs_name = hdr_id.split("::")[-1]
+                                elif hdr_id:
+                                    vs_name = hdr_id
+                            if not vs_name:
+                                source_parts = ce.get("source", "").split(".")
+                                raw_source = source_parts[-1] if len(source_parts) > 0 else "unknown"
+                                vs_name = raw_source.split("::")[-1] if "::" in raw_source else raw_source
+                                
+                            routing_id = f"{platform}::{vmap}::{vs_name}"
+                            
+                            L.info(f"[DEBUG MQTT] Broadcasting to variableset channel | routing_id: '{routing_id}'")
+                                
+                            await manager.broadcast(json.dumps(ce.data), "variableset", routing_id)
 
                             variables = ce.data.get("variables", {})
                             if "latitude" in variables and "longitude" in variables:
                                 try:
                                     target_id = None
                                     try:
-                                        # target_id = ce["deploymentref"]
                                         target_id = ce.get("deploymentref")
                                     except Exception:
                                         target_id = ce.data.get("attributes", {}).get("deployment_ref", {}).get("data", "unknown")
@@ -271,6 +288,9 @@ async def ws_deployment_c2(websocket: WebSocket, deployment_id: str):
                 # Parse the frontend string directly into a CloudEvent object
                 ce_obj = from_json(data.encode('utf-8'))
                 topic = ce_obj.get("destpath")
+                
+                L.info(f"Deployment C2 received manual action request", extra={"topic": topic, "type": ce_obj.get("type"), "deploymentref": ce_obj.get("deploymentref"), "payload": ce_obj.data})
+                
                 if topic:
                     await mqtt_publish_queue.put((topic, ce_obj))
             except Exception as e:
@@ -281,6 +301,7 @@ async def ws_deployment_c2(websocket: WebSocket, deployment_id: str):
 
 @app.websocket("/ws/variableset/{variableset_id}")
 async def ws_variableset(websocket: WebSocket, variableset_id: str):
+    L.info(f"[DEBUG WS] Frontend connected to variableset channel | variableset_id: '{variableset_id}'")
     await manager.connect(websocket, "variableset", variableset_id)
     try:
         while True:
@@ -292,7 +313,6 @@ async def ws_variableset(websocket: WebSocket, variableset_id: str):
                 target_id = payload.get("target_id")
 
                 if destpath and target_type:
-                    # --- THE FIX: Gateway takes ownership of building the CloudEvent ---
                     if target_type == "controller":
                         ce_obj = DAQEvent.create_controller_settings_request(
                             source=payload.get("source", f"envds.{config.daq_id}.dashboard"),
@@ -306,7 +326,6 @@ async def ws_variableset(websocket: WebSocket, variableset_id: str):
                             extra_header={"deviceid": target_id, "destpath": destpath}
                         )
                         
-                    # Drop the validated object directly onto the publisher queue
                     await mqtt_publish_queue.put((destpath, ce_obj))
             except Exception as e:
                 L.error(f"VariableSet Command Bridge Error: {e}")

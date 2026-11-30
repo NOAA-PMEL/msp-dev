@@ -489,25 +489,3 @@ class StandardInversion(SpiderInversionBase):
 
         return record
     
-class AerosolDynamicsInversion(SpiderInversionBase):
-    """
-    Proprietary inversion routine provided by Aerosol Dynamics.
-    """
-    def __init__(self, target_grid, config=None):
-        super().__init__(target_grid=target_grid, config=config)
-        # TODO: Add any specific setup (e.g., loading transfer matrices) here
-
-    def invert(self, record):
-        # TODO: Implement Aerosol Dynamics specific logic here
-        
-        # Example safety block
-        try:
-            pass
-        except Exception as e:
-            record["variables"]["diameter"]["data"] = [None] * self.num_diameter_bins
-            record["variables"]["dN"]["data"] = [None] * self.num_diameter_bins
-            record["variables"]["dlogDp"]["data"] = [None] * self.num_diameter_bins
-            record["variables"]["dNdlogDp"]["data"] = [None] * self.num_diameter_bins
-            record["variables"]["intN"]["data"] = None
-
-        return record

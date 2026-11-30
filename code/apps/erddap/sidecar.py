@@ -859,6 +859,8 @@ async def handle_ops_registry_insert(ce: dict):
 
     kind = def_key
     namespace = metadata.get("sampling_namespace", "unknown")
+    
+    # THE FIX: ERDDAP columns perfectly match metadata payload block.
     name = metadata.get("name") or def_block.get(f"{kind.replace('-', '_')}_id", "unknown")
     revision = metadata.get("revision", 1)
     
@@ -1223,22 +1225,16 @@ async def sync_definitions_loop():
                                 endpoint_key = jsonl_file.parent.name 
                                 
                                 if endpoint_key in ["variablemap-definition", "variableset-definition"]:
-                                    if len(row) > 6:
-                                        try:
-                                            payload = json.loads(row[6])
-                                            def_id = payload.get(f"{endpoint_key.replace('-', '_')}_id")
-                                            if def_id:
-                                                known_ids[endpoint_key].add(def_id)
-                                        except Exception:
-                                            pass
+                                    # With the new insert logic, row[3] (name) perfectly holds the full ID
+                                    known_ids[endpoint_key].add(name)
                                 else:
-                                    known_ids[endpoint_key].add(f"{namespace}::{name}::{valid_time}")
+                                    # Must match the Datastore's exact ID format to prevent infinite sync loops
+                                    known_ids[endpoint_key].add(f"{name}::{valid_time}")
             except Exception as e:
                 L.error(f"Discovery failed to parse system file {jsonl_file.name}", extra={"reason": str(e)})
 
     L.info("Pre-flight discovery complete.", extra={k: len(v) for k, v in known_ids.items()})
 
-    # Moved sleep after discovery to prevent cache misses while MQTT is processing live data
     await asyncio.sleep(10) 
 
     while True:

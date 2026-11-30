@@ -7,6 +7,7 @@ import sys
 from time import sleep
 from typing import List
 
+
 # import numpy as np
 from ulid import ULID
 from pathlib import Path
@@ -612,9 +613,11 @@ class SamplingConditionsManager:
                 if new_time == existing_time:
                     self.logger.debug(f"DEBUG load_condition: {composite_key} times are equal. SKIPPING reload.")
                     return # Already active
+            elif existing_config == condition:
+                return
             # ------------------------------------------------------------
             
-            self.logger.debug(f"DEBUG load_condition: OVERWRITING {composite_key}. Shutting down old instance.")
+            self.logger.warning(f"OVERWRITING {composite_key}: existing_time='{existing_time_str}' ({existing_time}), new_time='{new_time_str}' ({new_time}). Shutting down old instance.")
             old_condition_instance = existing_entry.get("condition")
             if old_condition_instance:
                 old_condition_instance.shutdown()
@@ -629,6 +632,8 @@ class SamplingConditionsManager:
             
         self.sampling_conditions["conditions"][composite_key]["config"] = condition
 
+        default_dep_ref = cond_ns.split("/")[-1] if "/" in cond_ns else ""
+
         # Map sources to targets
         for source_name, source in condition.get("sources", {}).items():
             vm_name = source["variablemap_name"]
@@ -641,10 +646,12 @@ class SamplingConditionsManager:
                 self.sampling_conditions["sources"][src_id] = {"targets": []}
                 
             source_variable = source["variable"]
+            source_dep_ref = source.get("deployment_ref") or default_dep_ref
             target_entry = {
                 "condition": composite_key,
                 "source_name": source_name,
                 "source_variable": source_variable,
+                "source_deployment_ref": source_dep_ref,
             }
             
             if target_entry not in self.sampling_conditions["sources"][src_id]["targets"]:
@@ -1016,8 +1023,14 @@ class SamplingConditionsManager:
         try:
             self.logger.debug("variableset_data_update", extra={"ce": ce})
             
+            incoming_dep_ref = ce.data.get("attributes", {}).get("deployment_ref", {}).get("data", "")
+
             raw_source = ce.get("source", "UNKNOWN_SOURCE")
-            src_id = raw_source.split(".")[-1]
+            
+            # --- THE FIX 2: Extract exact variablesetid from headers to avoid truncation ---
+            src_id = ce.get("variablesetid", "")
+            if not src_id:
+                src_id = raw_source.split(".")[-1]
 
             # --- ADDED DEBUGGING ---
             available_sources = list(self.sampling_conditions["sources"].keys())
@@ -1041,6 +1054,10 @@ class SamplingConditionsManager:
             data_map = dict()
 
             for target in self.sampling_conditions["sources"][src_id]["targets"]:
+                expected_dep_ref = target.get("source_deployment_ref", "")
+                if incoming_dep_ref and expected_dep_ref and incoming_dep_ref != expected_dep_ref:
+                    continue
+
                 cond_key = target["condition"]
                 
                 if cond_key not in data_map:

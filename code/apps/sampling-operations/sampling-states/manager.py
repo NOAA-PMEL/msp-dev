@@ -46,7 +46,6 @@ from envds.util.util import (
 from envds.sampling.event import SamplingEvent
 from envds.sampling.types import SamplingEventType as sampet
 
-
 # import pymongo
 
 import uvicorn
@@ -375,8 +374,12 @@ class SamplingState:
                                     else:
                                         break
                                 
-                                # If the streak started before or exactly at the required time boundary, transition!
-                                if streak_start_ts <= transition_str:
+                                # If the streak started before OR within 2 seconds of the required time boundary, transition!
+                                # This 2-second grace period allows the state to transition even if the exact boundary packet was slightly delayed
+                                grace_dt = get_datetime_with_delta(delta=2, dt=string_to_datetime(transition_str))
+                                grace_str = datetime_to_string(grace_dt)
+                                
+                                if streak_start_ts <= grace_str:
                                     req["status"] = target_status
 
                         state_status.append(req["status"])
@@ -430,35 +433,6 @@ class SamplingState:
 
             # Sleep until the next integer second
             await asyncio.sleep(time_to_next(1))
-
-    # async def data_gc(self):
-    #     while True:
-    #         try:
-    #             for req_type, req_kind in self.requirements.items():
-    #                 for req_name, req in req_kind.items():
-    #                     gc_time = req["transition_time"]["to_become_false"]
-    #                     if req["transition_time"]["to_become_true"] > gc_time:
-    #                         gc_time = req["transition_time"]["to_become_true"]
-    #                     # self.logger.debug("data_gc1", extra={"gc_time": gc_time, "req": req})
-    #                     # delta = timedelta(seconds=(gc_time * -1))
-    #                     # gc_dt = get_datetime_with_delta(delta)
-    #                     dt_now = get_datetime().replace(tzinfo=timezone.utc)
-    #                     gc_dt = get_datetime_with_delta(delta=(-(gc_time)), dt=dt_now)
-    #                     # self.logger.debug("data_gc1", extra={"gc_time": gc_time, "now": get_datetime_string(), "gc_dt": gc_dt})
-    #                     keys = list(req["data"].keys())
-    #                     # self.logger.debug("data_gc", extra={"keys": keys, "gc_dt": gc_dt})
-    #                     del_list = []
-    #                     for k in keys:
-    #                         # self.logger.debug("data_gc2", extra={"key": string_to_datetime(k).replace(tzinfo=timezone.utc), "gc_dt": gc_dt, "dt_now": get_datetime()})
-    #                         # self.logger.debug("data_gc2", extra={"diff": string_to_datetime(k).replace(tzinfo=timezone.utc) < gc_dt})
-    #                         if string_to_datetime(k).replace(tzinfo=timezone.utc) < gc_dt:
-    #                             # self.logger.debug("data_gc-pop", extra={"keys": k})
-    #                             # del self.requirements[req_type][req_name]["data"][k]
-    #                             req["data"].pop(k)
-    #             self.logger.debug("data_gc", extra={"self.req": self.requirements[req_type][req_name]["data"]})
-    #         except Exception as e:
-    #             self.logger.error("data_gc", extra={"reason": e})
-    #         await asyncio.sleep(time_to_next(30))
             
     async def data_gc(self):
         """
@@ -891,8 +865,9 @@ class SamplingStatesManager:
                     self.logger.warning(f"REJECTED STALE CONFIG: {state_name} ({new_time_str} is older than active {existing_time_str})")
                     return
                 if new_time == existing_time:
-                    if existing_config == state:
-                        return # Config hasn't changed and timestamp is the same, do not restart!
+                    return # Config timestamp hasn't advanced, DO NOT wipe memory!
+            elif existing_config == state:
+                return
             # ------------------------------------------------------------
                 
             old_state = existing_entry.get("state")
